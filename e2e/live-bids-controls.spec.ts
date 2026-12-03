@@ -210,3 +210,50 @@ test.describe("live bid officer restrictions", () => {
     await expect(page.getByText("Live bid detail")).toHaveCount(0);
   });
 });
+
+test.describe("live bids: your standing", () => {
+  test.use({ storageState: "e2e/.auth/member.json" });
+
+  test("refetches the viewer's priority when a round resolves and shows the drop", async ({ page }) => {
+    let priority = 2;
+    await page.route("**/api/me/standings", (route) =>
+      route.fulfill({
+        json: { at: Date.now(), standings: [{ playerId: 1, name: "Tester", ep: 500, gp: 100, priorityRating: priority }] },
+      }),
+    );
+    await page.route("**/api/live-bids/state", (route) => route.fulfill({ json: { type: "state", collectingDetail: "full", rounds: [] } }));
+    let socket: import("@playwright/test").WebSocketRoute | null = null;
+    await page.routeWebSocket("**/api/live-bids/ws", (ws) => {
+      socket = ws;
+    });
+    await page.goto("/live-bids");
+    await expect.poll(() => socket !== null).toBe(true);
+
+    const resolvedFrame = (itemName: string, at: number) =>
+      JSON.stringify({
+        type: "state",
+        collectingDetail: "full",
+        rounds: [
+          {
+            itemName,
+            officerName: "Officer",
+            bids: [bid("Tester", "High Bid", 2)],
+            bidCount: 1,
+            winners: [bid("Tester", "High Bid", 2)],
+            status: "resolved",
+            lastSeenAt: at,
+            startedAt: 1,
+          },
+        ],
+      });
+
+    socket!.send(resolvedFrame("First Item", Date.now()));
+    const strip = page.getByRole("region", { name: "Your standing" });
+    await expect(strip.getByText("2.0000")).toBeVisible();
+
+    priority = 1.5;
+    socket!.send(resolvedFrame("Second Item", Date.now() + 1));
+    await expect(strip.getByText("1.5000", { exact: true })).toBeVisible();
+    await expect(strip.getByText(/Priority dropped 0\.5000 \(was 2\.0000\)/)).toBeVisible();
+  });
+});

@@ -3,7 +3,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { ItemLink } from "@/components/items/ItemLink";
+import { MyStandingStrip } from "@/components/live-bids/MyStandingStrip";
 import { useConfirm } from "@/components/ui/ConfirmDialog";
+import type { MyStanding } from "@/lib/epgp/my-standings";
 
 // Mirrors BidsPanel.tsx's own tier ordering (seekers-epgp-parser) — the
 // live view should rank bids the same way the officer's "Determine
@@ -112,7 +114,17 @@ function StatusPill({ status }: { status: LiveStatus }) {
 // default), resolved server-side by the page. Shows a per-card "Remove for
 // everyone" — for a round no officer app is left to clear (2026-10-10, an
 // instance crash left Ring of Nobility stuck on the board overnight).
-export function LiveBidsView({ canForceClear = false }: { canForceClear?: boolean }) {
+export function LiveBidsView({
+  canForceClear = false,
+  myStandings = [],
+  myStandingsAt,
+}: {
+  canForceClear?: boolean;
+  // The viewer's own EP/GP/priority at page render; MyStandingStrip keeps
+  // it current from there.
+  myStandings?: MyStanding[];
+  myStandingsAt: number;
+}) {
   const confirm = useConfirm();
   const [forceClearError, setForceClearError] = useState<string | null>(null);
   const [connection, setConnection] = useState<ConnectionStatus>("connecting");
@@ -120,6 +132,7 @@ export function LiveBidsView({ canForceClear = false }: { canForceClear?: boolea
   const [collectingDetail, setCollectingDetail] = useState<CollectingDetail>("full");
   const [now, setNow] = useState(() => Date.now());
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshTick, setRefreshTick] = useState(0);
   // Resolved cards this viewer just dismissed — optimistic hide until the
   // server's next frame (which the dismiss POST triggers) drops the round
   // for this account anyway. See the comment block up top.
@@ -210,6 +223,7 @@ export function LiveBidsView({ canForceClear = false }: { canForceClear?: boolea
 
   async function onRefresh() {
     setRefreshing(true);
+    setRefreshTick((t) => t + 1);
     try {
       const resp = await fetch("/api/live-bids/state");
       if (resp.ok) {
@@ -338,6 +352,19 @@ export function LiveBidsView({ canForceClear = false }: { canForceClear?: boolea
       });
   }, [rounds, pendingDismiss, hiddenCollecting]);
 
+  // Every resolved round (dismissed ones included — a dismissed win still
+  // charged GP). Changes when a round resolves, which is MyStandingStrip's
+  // cue to refetch.
+  const resolvedSignature = useMemo(
+    () =>
+      rounds
+        .filter((r) => r.status === "resolved")
+        .map((r) => `${r.itemName}@${r.lastSeenAt}`)
+        .sort()
+        .join("|"),
+    [rounds],
+  );
+
   const liveCount = visibleRounds.filter((r) => r.status === "live").length;
   const resolvedCount = visibleRounds.filter((r) => r.status === "resolved").length;
 
@@ -356,6 +383,14 @@ export function LiveBidsView({ canForceClear = false }: { canForceClear?: boolea
 
   return (
     <div>
+      <MyStandingStrip
+        initial={myStandings}
+        initialAt={myStandingsAt}
+        resolvedSignature={resolvedSignature}
+        connected={connection === "open"}
+        refreshTick={refreshTick}
+        now={now}
+      />
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${pill.cls}`}>
           <span className="h-1.5 w-1.5 rounded-full bg-current" />
