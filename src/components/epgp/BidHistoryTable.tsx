@@ -3,14 +3,8 @@
 import { ledgerDate } from "@/lib/format-date";
 import { ItemLink } from "@/components/items/ItemLink";
 import { SortableTh, useTableSort } from "@/components/ui/table-sort";
+import { BID_STATUS_CLASS, BID_STATUS_LABEL, BID_STATUS_TITLE } from "@/lib/epgp/bid-status";
 import type { BidHistoryRow } from "@/lib/epgp/ledger-list";
-
-const STATUS_CLASSES: Record<BidHistoryRow["status"], string> = {
-  won: "text-emerald-400",
-  lost: "text-neutral-500",
-  active: "text-amber-400",
-  retracted: "text-neutral-600 line-through",
-};
 
 type Col = "date" | "item" | "character" | "bid" | "recordedPriority" | "currentPriority" | "result";
 
@@ -87,7 +81,7 @@ export function BidHistoryTable({ rows }: { rows: BidHistoryRow[] }) {
               <td className="px-3 py-2 text-neutral-400">{ledgerDate(r.occurredAt, "parse")}</td>
               <td className="px-3 py-2 font-medium"><ItemLink name={r.itemName} itemId={r.itemId} /></td>
               <td className="px-3 py-2 text-neutral-400">{r.characterName}</td>
-              <td className="px-3 py-2 text-neutral-400">{r.tier}</td>
+              <td className={`px-3 py-2 ${r.status === "retracted" ? "text-neutral-600 line-through" : "text-neutral-400"}`}>{r.tier}</td>
               <td className="hidden px-3 py-2 text-neutral-500 sm:table-cell">{fmtPriority(r.prioritySnapshot)}</td>
               <td className="hidden px-3 py-2 text-neutral-500 sm:table-cell">{fmtPriority(r.currentPriority)}</td>
               <td className="px-3 py-2 text-neutral-500 sm:hidden">
@@ -96,7 +90,9 @@ export function BidHistoryTable({ rows }: { rows: BidHistoryRow[] }) {
                   <span className="text-xs text-neutral-600">now {fmtPriority(r.currentPriority)}</span>
                 </div>
               </td>
-              <td className={`px-3 py-2 font-medium capitalize ${STATUS_CLASSES[r.status]}`}>{r.status}</td>
+              <td className={`px-3 py-2 font-medium ${BID_STATUS_CLASS[r.status]}`} title={BID_STATUS_TITLE[r.status]}>
+                {BID_STATUS_LABEL[r.status]}
+              </td>
               <td className="px-3 py-2 text-neutral-500">{r.note ?? "—"}</td>
             </tr>
           ))}

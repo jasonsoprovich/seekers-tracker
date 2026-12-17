@@ -21,7 +21,7 @@ import { getPlatformProxy } from "wrangler";
 
 import * as schema from "../src/db";
 import { bids, characters, gpLedger, lootEvents, players, playerEpgpTotals, users } from "../src/db";
-import { finalizeBidRound } from "../src/lib/epgp/bid-finalization";
+import { finalizeBidRound, findPriorityConflicts } from "../src/lib/epgp/bid-finalization";
 import { UNKNOWN_CLASS_ID, UNKNOWN_RACE_ID } from "../src/lib/eq/enums";
 
 const SNAPSHOT_NAME = "phase3-bid-finalization-test";
@@ -275,6 +275,104 @@ async function main() {
       check(failures, gpWinner1.length === 3, `first winner now has 3 GP rows total (got ${gpWinner1.length})`);
       check(failures, gpWinner2.length === 1, `second winner charged once (got ${gpWinner2.length})`);
     }
+
+    // -----------------------------------------------------------------
+    // Scenario F (2026-12-16): priority safety net + cancelled bids. A
+    // losing bid that outranks the winner is a 409 that writes nothing; the
+    // same round with that bid marked cancelled records it as 'retracted'
+    // and goes through; confirmPriorityOverride records an intended pick.
+    // -----------------------------------------------------------------
+    console.log("\nScenario F: priority conflict 409, cancelled bids, override");
+    const fLoot = (await db.select().from(lootEvents)).length;
+    const itemF = `Verify Item F ${randomUUID().slice(0, 6)}`;
+    const fEntries = (cancelled: boolean) => [
+      { characterName: winnerName, tier: "Low Bid", occurredAt: now.toISOString(), isWinner: true },
+      { characterName: loserName, tier: "High Bid", occurredAt: now.toISOString(), isWinner: false, cancelled },
+    ];
+    const resultF1 = await finalizeBidRound(db, { itemName: itemF, entries: fEntries(false), submissionId: randomUUID() }, enteredBy);
+    check(failures, !resultF1.ok && resultF1.status === 409, `a higher-tier loser is a 409 (status ${resultF1.status})`);
+    check(
+      failures,
+      !resultF1.ok && resultF1.priorityConflicts?.length === 1 && resultF1.priorityConflicts[0].loser === loserName,
+      "the 409 names the outranking loser",
+    );
+    check(failures, (await db.select().from(lootEvents)).length === fLoot, "the 409 wrote nothing");
+
+    const resultF2 = await finalizeBidRound(db, { itemName: itemF, entries: fEntries(true), submissionId: randomUUID() }, enteredBy);
+    check(failures, resultF2.ok, `the same round with the bid cancelled records (${resultF2.ok ? "" : resultF2.error})`);
+    if (resultF2.ok) {
+      const fBids = await db.select().from(bids).where(eq(bids.lootEventId, resultF2.lootEventId));
+      check(failures, fBids.some((b) => b.characterId === loser.characterId && b.status === "retracted"), "the cancelled bid is stored as 'retracted'");
+      check(failures, fBids.some((b) => b.characterId === winner.characterId && b.status === "won"), "the winner is still 'won'");
+      const fGpLoser = await db.select().from(gpLedger).where(eq(gpLedger.characterId, loser.characterId));
+      check(failures, fGpLoser.length === 0, "the cancelled bidder was never charged");
+    }
+
+    const resultF3 = await finalizeBidRound(
+      db,
+      { itemName: `${itemF} override`, entries: fEntries(false), submissionId: randomUUID(), confirmPriorityOverride: true },
+      enteredBy,
+    );
+    check(failures, resultF3.ok, `confirmPriorityOverride records an intended pick (${resultF3.ok ? "" : resultF3.error})`);
+
+    const resultF4 = await finalizeBidRound(
+      db,
+      {
+        itemName: `${itemF} cancelled winner`,
+        entries: [{ characterName: winnerName, tier: "Low Bid", occurredAt: now.toISOString(), isWinner: true, cancelled: true }],
+        submissionId: randomUUID(),
+      },
+      enteredBy,
+    );
+    check(failures, !resultF4.ok && resultF4.status === 400, `a cancelled winner is rejected (status ${resultF4.status})`);
+
+    const resultF5 = await finalizeBidRound(
+      db,
+      {
+        itemName: `${itemF} bad flag`,
+        entries: [{ characterName: winnerName, tier: "Low Bid", occurredAt: now.toISOString(), isWinner: true, cancelled: "yes" }],
+        submissionId: randomUUID(),
+      },
+      enteredBy,
+    );
+    check(failures, !resultF5.ok && resultF5.status === 400, "a non-boolean cancelled is a 400");
+
+    // findPriorityConflicts on its own — the same-tier priority case needs
+    // real priorities, which brand-new verify players don't have.
+    const row = (characterName: string, playerId: number, tier: string, status: "won" | "lost" | "retracted", p: number | null) => ({
+      characterName,
+      playerId,
+      tier,
+      status,
+      prioritySnapshot: p,
+    });
+    const sameTier = findPriorityConflicts([row("Hakammer", 1, "Low Bid", "won", 11.9854), row("Takkisina", 2, "Low Bid", "lost", 12.0931)]);
+    check(failures, sameTier.length === 1 && sameTier[0].loser === "Takkisina", "same tier, higher priority loser is flagged");
+    check(
+      failures,
+      findPriorityConflicts([row("Hakammer", 1, "Low Bid", "won", 11.9854), row("Takkisina", 2, "Low Bid", "retracted", 12.0931)]).length === 0,
+      "a cancelled higher-priority bid is not flagged",
+    );
+    check(
+      failures,
+      findPriorityConflicts([row("A", 1, "Low Bid", "won", 5), row("B", 2, "Low Bid", "lost", 4), row("C", 3, "Alt Loot", "lost", 20)]).length === 0,
+      "a correct pick (lower priority, lower tier losers) is not flagged",
+    );
+    check(
+      failures,
+      findPriorityConflicts([row("Main", 1, "Low Bid", "won", 5), row("Alt", 1, "Low Bid", "lost", 9)]).length === 0,
+      "a loser on the winner's own account is not flagged",
+    );
+    check(
+      failures,
+      findPriorityConflicts([row("A", 1, "Low Bid", "won", null), row("B", 2, "Low Bid", "lost", 9)]).length === 0,
+      "same tier with an unknown priority is not flagged",
+    );
+    check(
+      failures,
+      findPriorityConflicts([row("W1", 1, "High Bid", "won", 9), row("W2", 2, "High Bid", "won", 3), row("L", 3, "High Bid", "lost", 5)]).length === 1,
+      "multi-winner: a loser ahead of the weakest winner is flagged",
+    );
 
     console.log(failures.n === 0 ? "\nAll checks passed." : `\n${failures.n} check(s) FAILED.`);
   } finally {

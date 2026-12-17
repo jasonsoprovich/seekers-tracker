@@ -4,15 +4,10 @@ import { useMemo, useState } from "react";
 
 import type { RaidLoot } from "@/lib/epgp/raids";
 import { ItemLink } from "@/components/items/ItemLink";
+import { BID_STATUS_CLASS, BID_STATUS_LABEL, BID_STATUS_TITLE } from "@/lib/epgp/bid-status";
 
 const TIER_RANK: Record<string, number> = { "High Bid": 4, "Medium Bid": 3, "Low Bid": 2, "Alt Loot": 1 };
 
-const STATUS_CLASS: Record<RaidLoot["bids"][number]["status"], string> = {
-  won: "text-emerald-400",
-  lost: "text-neutral-500",
-  active: "text-amber-400",
-  retracted: "text-neutral-600 line-through",
-};
 
 // The raid detail page's Loot table, with each item row expandable to the
 // full bid list + priorities behind the win (post-live-test-1 LT-18) — so
@@ -50,10 +45,14 @@ export function RaidLootTable({ loot, timeZone }: { loot: RaidLoot[]; timeZone: 
           {loot.map((l) => {
             const isOpen = open.has(l.lootEventId);
             const hasBids = l.bids.length > 0;
+            const cancelled = l.bids.filter((b) => b.status === "retracted").length;
             const winners = l.winners.length ? l.winners : [{ characterName: "—", tier: "—", gp: null, note: null }];
             const ranked = [...l.bids].sort((a, b) => {
               if (a.status === "won" && b.status !== "won") return -1;
               if (b.status === "won" && a.status !== "won") return 1;
+              // Cancelled bids go last — they never competed for the item.
+              if (a.status === "retracted" && b.status !== "retracted") return 1;
+              if (b.status === "retracted" && a.status !== "retracted") return -1;
               const rank = (TIER_RANK[b.tier] ?? 0) - (TIER_RANK[a.tier] ?? 0);
               if (rank !== 0) return rank;
               return (b.prioritySnapshot ?? -Infinity) - (a.prioritySnapshot ?? -Infinity);
@@ -78,7 +77,11 @@ export function RaidLootTable({ loot, timeZone }: { loot: RaidLoot[]; timeZone: 
                     <span className="flex-[2] font-medium">
                       <span className="mr-1 text-[10px] text-neutral-500">{hasBids && isOpen ? "▾" : "▸"}</span>
                       <ItemLink name={l.itemName} itemId={l.itemId} />
-                      {hasBids && <span className="ml-2 text-[11px] font-normal text-neutral-500">{l.bids.length} bids</span>}
+                      {hasBids && (
+                        <span className="ml-2 text-[11px] font-normal text-neutral-500">
+                          {l.bids.length - cancelled} bids{cancelled > 0 ? ` · ${cancelled} cancelled` : ""}
+                        </span>
+                      )}
                     </span>
                     <span className="flex-[2] space-y-1">
                       {winners.map((winner, index) => <span key={index} className={winner.characterName === "—" ? "text-neutral-600" : "block"}>{winner.characterName}</span>)}
@@ -113,11 +116,13 @@ export function RaidLootTable({ loot, timeZone }: { loot: RaidLoot[]; timeZone: 
                             {ranked.map((b, j) => (
                               <tr key={j}>
                                 <td className="py-1 pr-4 text-neutral-300">{b.characterName}</td>
-                                <td className="py-1 pr-4 text-neutral-400">{b.tier}</td>
+                                <td className={`py-1 pr-4 ${b.status === "retracted" ? "text-neutral-600 line-through" : "text-neutral-400"}`}>{b.tier}</td>
                                 <td className="py-1 pr-4 tabular-nums text-neutral-400">
                                   {b.prioritySnapshot != null ? b.prioritySnapshot.toFixed(4) : "—"}
                                 </td>
-                                <td className={`py-1 capitalize ${STATUS_CLASS[b.status]}`}>{b.status}</td>
+                                <td className={`py-1 ${BID_STATUS_CLASS[b.status]}`} title={BID_STATUS_TITLE[b.status]}>
+                                  {BID_STATUS_LABEL[b.status]}
+                                </td>
                               </tr>
                             ))}
                           </tbody>

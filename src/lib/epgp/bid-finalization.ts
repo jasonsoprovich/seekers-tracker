@@ -48,7 +48,27 @@ const DUPLICATE_WINDOW_MS = 12 * 60 * 60 * 1000;
 // not.
 const MAX_BID_ENTRIES = 200;
 
-export type BidRoundEntryInput = { characterName?: unknown; tier?: unknown; occurredAt?: unknown; isWinner?: unknown };
+// Winner order the officer app uses (BidsPanel.tsx TIER_RANK): tier first,
+// then priority. Alt Loot ranks below Low Bid even though both cost 10 GP.
+const TIER_RANK: Record<string, number> = { "High Bid": 4, "Medium Bid": 3, "Low Bid": 2, "Alt Loot": 1, "Rot (No-Drop)": 0 };
+
+// `cancelled` (2026-12-16): the bidder sent "cancel my bid" after bidding.
+// Recorded as bids.status 'retracted' (shown as "Cancelled") instead of
+// 'lost', so Bids History doesn't make a cancelled higher-priority bid look
+// like it was wrongly passed over. Optional — older app builds never send it.
+export type BidRoundEntryInput = { characterName?: unknown; tier?: unknown; occurredAt?: unknown; isWinner?: unknown; cancelled?: unknown };
+
+// A non-cancelled losing bid that outranks a winner: a higher tier, or the
+// same tier with a higher priority. Returned with a 409 so the officer
+// confirms the pick (confirmPriorityOverride) before GP is charged.
+export type PriorityConflict = {
+  winner: string;
+  winnerTier: string;
+  winnerPriority: number | null;
+  loser: string;
+  loserTier: string;
+  loserPriority: number | null;
+};
 
 export type FinalizeBidRoundInput = {
   itemName?: unknown;
@@ -59,6 +79,10 @@ export type FinalizeBidRoundInput = {
   entries?: unknown;
   note?: unknown;
   confirmDuplicate?: unknown;
+  // Record even though a losing bid outranks a winner (see PriorityConflict).
+  // confirmDuplicate also skips that check: older app builds show any 409
+  // as "Record anyway" and resend with confirmDuplicate only.
+  confirmPriorityOverride?: unknown;
   submissionId?: unknown;
 };
 
@@ -83,11 +107,12 @@ export type FinalizeBidRoundResult =
       status: number;
       error: string;
       duplicate?: { lootEventId: number; itemName: string; occurredAt: string };
+      priorityConflicts?: PriorityConflict[];
       unmatched?: string[];
       invalidTiers?: string[];
     };
 
-type BidRoundEntry = { characterName: string; tier: string; occurredAt: string; isWinner: boolean };
+type BidRoundEntry = { characterName: string; tier: string; occurredAt: string; isWinner: boolean; cancelled?: boolean };
 
 function isBidEntry(e: unknown): e is BidRoundEntry {
   const entry = e as BidRoundEntryInput;
@@ -95,8 +120,48 @@ function isBidEntry(e: unknown): e is BidRoundEntry {
     typeof entry?.characterName === "string" &&
     typeof entry?.tier === "string" &&
     typeof entry?.occurredAt === "string" &&
-    typeof entry?.isWinner === "boolean"
+    typeof entry?.isWinner === "boolean" &&
+    (entry.cancelled === undefined || typeof entry.cancelled === "boolean")
   );
+}
+
+function fmtPriority(p: number | null): string {
+  return p === null ? "no priority" : p.toFixed(4);
+}
+
+// Pure: every (winner, loser) pair where a non-cancelled loser outranks the
+// winner. A loser on the winner's own account (alt + main both bid) is not a
+// conflict. Same-tier pairs are only compared when both priorities are known.
+export function findPriorityConflicts(
+  bidValues: { characterName: string; playerId: number | null; tier: string; status: "won" | "lost" | "retracted"; prioritySnapshot: number | null }[],
+): PriorityConflict[] {
+  const winners = bidValues.filter((b) => b.status === "won");
+  const winnerPlayers = new Set(winners.map((w) => w.playerId).filter((id): id is number => id !== null));
+  const out: PriorityConflict[] = [];
+  for (const l of bidValues) {
+    if (l.status !== "lost") continue;
+    if (l.playerId !== null && winnerPlayers.has(l.playerId)) continue;
+    const lr = TIER_RANK[l.tier];
+    if (lr === undefined) continue;
+    for (const w of winners) {
+      const wr = TIER_RANK[w.tier];
+      if (wr === undefined) continue;
+      const outranks =
+        lr > wr || (lr === wr && l.prioritySnapshot !== null && w.prioritySnapshot !== null && l.prioritySnapshot > w.prioritySnapshot);
+      if (outranks) {
+        out.push({
+          winner: w.characterName,
+          winnerTier: w.tier,
+          winnerPriority: w.prioritySnapshot,
+          loser: l.characterName,
+          loserTier: l.tier,
+          loserPriority: l.prioritySnapshot,
+        });
+        break; // one line per loser is enough for the warning
+      }
+    }
+  }
+  return out;
 }
 
 function parseOccurredAt(raw: string): Date | null {
@@ -174,6 +239,10 @@ export async function finalizeBidRound(
   const winners = entries.filter((e) => e.isWinner);
   if (winners.length === 0) {
     return { ok: false, status: 400, error: "At least one entry must be marked as a winner." };
+  }
+  const cancelledWinner = winners.find((w) => w.cancelled === true);
+  if (cancelledWinner) {
+    return { ok: false, status: 400, error: `${cancelledWinner.characterName}'s bid is marked cancelled, so it can't be the winner.` };
   }
   for (const w of winners) {
     if (!parseOccurredAt(w.occurredAt)) {
@@ -278,7 +347,14 @@ export async function finalizeBidRound(
   // happens fully before any statement is built.
   const unmatched: string[] = [];
   const invalidTiers: string[] = [];
-  const bidValues: { characterId: number; playerId: number | null; tier: string; status: "won" | "lost"; prioritySnapshot: number | null }[] = [];
+  const bidValues: {
+    characterId: number;
+    characterName: string;
+    playerId: number | null;
+    tier: string;
+    status: "won" | "lost" | "retracted";
+    prioritySnapshot: number | null;
+  }[] = [];
   for (const entry of entries) {
     const character = byLowerName.get(entry.characterName.trim().toLowerCase());
     if (!character) {
@@ -291,13 +367,14 @@ export async function finalizeBidRound(
     }
     bidValues.push({
       characterId: character.id,
+      characterName: character.name,
       // Phase 7 task 7.3 — captured now so BidHistoryTable's "Current PR"
       // keeps tracking the same real person even if this character is
       // reassigned to a different account later. See schema.ts's own
       // comment on bids.playerId.
       playerId: character.playerId,
       tier: entry.tier,
-      status: entry.isWinner ? "won" : "lost",
+      status: entry.isWinner ? "won" : entry.cancelled === true ? "retracted" : "lost",
       prioritySnapshot: priorityFor(character),
     });
   }
@@ -306,6 +383,25 @@ export async function finalizeBidRound(
     // check above, so this can only happen on a malformed/empty payload;
     // guard it anyway rather than writing an orphaned loot event.
     return { ok: false, status: 422, error: "None of the submitted entries resolved to a character and a valid tier.", unmatched, invalidTiers };
+  }
+
+  // Safety net (2026-12-16): refuse to charge GP when a non-cancelled losing
+  // bid outranks a winner, until the officer confirms the pick. Checked after
+  // every entry resolved and before anything is written. Same priorities as
+  // the bids' own Recorded PR, so the warning matches what Bids History shows.
+  if (body.confirmPriorityOverride !== true && body.confirmDuplicate !== true) {
+    const conflicts = findPriorityConflicts(bidValues);
+    if (conflicts.length > 0) {
+      const lines = conflicts.map(
+        (c) => `${c.loser} (${c.loserTier}, ${fmtPriority(c.loserPriority)}) outranks winner ${c.winner} (${c.winnerTier}, ${fmtPriority(c.winnerPriority)})`,
+      );
+      return {
+        ok: false,
+        status: 409,
+        error: `Check the winner for "${itemName}": ${lines.join("; ")}. If a bid was cancelled, mark it cancelled; otherwise confirm to record it anyway.`,
+        priorityConflicts: conflicts,
+      };
+    }
   }
 
   // A stable key every statement below can resolve "the row this batch is
@@ -414,6 +510,7 @@ export async function finalizeBidRound(
   // SAME batch as everything else so it's atomic with the round it
   // describes: never orphaned by a rolled-back batch, never missing from a
   // committed one.
+  const cancelledCount = bidValues.filter((v) => v.status === "retracted").length;
   const bidActor = await officerApiActor(db, enteredBy);
   statements.push(
     db.insert(systemEventLog).values({
@@ -425,8 +522,8 @@ export async function finalizeBidRound(
       action: "epgp.bids.finalize",
       targetType: "loot_event",
       targetLabel: itemCheck.value,
-      summary: `Bid round recorded: ${itemCheck.value} (${bidValues.length} bids, ${winners.length} winner(s))`,
-      after: { itemName: itemCheck.value, bids: bidValues.length, winners: winners.length, chargedPlayerIds: [...chargedPlayerIds] },
+      summary: `Bid round recorded: ${itemCheck.value} (${bidValues.length} bids, ${winners.length} winner(s)${cancelledCount > 0 ? `, ${cancelledCount} cancelled` : ""})`,
+      after: { itemName: itemCheck.value, bids: bidValues.length, winners: winners.length, cancelled: cancelledCount, chargedPlayerIds: [...chargedPlayerIds] },
       requestId: bidActor.requestId ?? null,
     }),
   );

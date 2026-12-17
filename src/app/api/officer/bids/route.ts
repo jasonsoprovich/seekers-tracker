@@ -42,6 +42,7 @@ export async function POST(request: Request) {
       {
         error: result.error,
         ...(result.duplicate ? { duplicate: result.duplicate } : {}),
+        ...(result.priorityConflicts ? { priorityConflicts: result.priorityConflicts } : {}),
         ...(result.unmatched ? { unmatched: result.unmatched, invalidTiers: result.invalidTiers } : {}),
       },
       { status: result.status },
